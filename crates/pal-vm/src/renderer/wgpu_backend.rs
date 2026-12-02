@@ -313,7 +313,9 @@ impl WgpuBackend {
 
     /// The caller must keep this CAMetalLayer attached and alive for the
     /// lifetime of the renderer.
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    // Fork: only the desktop-feature FFI calls this, and PhysicalSize comes
+    // from winit, so the mobile (gpu-only) build must leave it out.
+    #[cfg(all(feature = "desktop", any(target_os = "macos", target_os = "ios")))]
     pub(crate) async unsafe fn from_metal_layer(
         layer: *mut std::ffi::c_void,
         size: PhysicalSize<u32>,
