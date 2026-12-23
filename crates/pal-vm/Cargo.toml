@@ -8,7 +8,7 @@ rust-version.workspace = true
 [lib]
 name = "pal_vm"
 path = "src/lib.rs"
-crate-type = ["rlib", "cdylib", "staticlib"]
+crate-type = ["rlib"]
 
 [[bin]]
 name = "sena"

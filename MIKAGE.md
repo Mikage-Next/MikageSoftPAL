@@ -25,6 +25,11 @@ Work happens on the `mikage` branch; `main` mirrors upstream.
   desktop builds use the system CJK font paths. Tests need a system CJK font
   (Linux: `apt install fonts-noto-cjk`).
 - `AudioSink::render_f32` for the pulled output.
+- Linked with Mikage's other engines: the app links seven engines into one
+  library, so all use wgpu 30.0.2, the crates it links build as an `rlib`
+  only (for a library of its own: `cargo rustc --crate-type cdylib`),
+  and vendored crates other engines also carry have versions of their own
+  (`na_mpeg2_decoder` 0.1.1, `na_wmv_player` 0.2.1, `game-network` 0.1.1).
 - `pal_vm::set_save_directory`: saves (the original's files and the
   portable `sena_rs/` ones) can go to a folder of the host's instead of the
   game folder's `save/`. `SenaMobileConfig.save_dir` sets it; a new folder
