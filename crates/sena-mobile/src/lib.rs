@@ -223,19 +223,32 @@ pub unsafe extern "C" fn sena_mobile_open(config: *const SenaMobileConfig) -> *m
         // index can actually be decoded. Only structural metadata is logged.
         if let (Some(container), Some(tables)) = (&found.moe_container, &found.moe_tables) {
             match std::fs::read(container) {
-                Ok(raw) => match pal_asset::MoeIndex::open(&raw, tables) {
-                    Ok(index) => log::emit(
-                        log::INFO,
-                        &format!(
-                            "moe index decoded: {} resources, {} index bytes",
-                            index.resources.len(),
-                            index.header.index_expanded_len
+                Ok(raw) => {
+                    match pal_asset::MoeIndex::open(&raw, tables) {
+                        Ok(index) => log::emit(
+                            log::INFO,
+                            &format!(
+                                "moe index decoded: {} resources, {} index bytes",
+                                index.resources.len(),
+                                index.header.index_expanded_len
+                            ),
                         ),
-                    ),
-                    Err(err) => {
-                        log::emit(log::WARN, &format!("moe index rejected: {err:?}"))
+                        Err(err) => {
+                            log::emit(log::WARN, &format!("moe index rejected: {err:?}"))
+                        }
                     }
-                },
+                    if let Some(compiler) = &found.moe_compiler_tables {
+                        match pal_asset::MoeSenaTable::open(&raw, tables, compiler) {
+                            Ok(table) => log::emit(
+                                log::INFO,
+                                &format!("moe text table decoded: {} entries", table.len()),
+                            ),
+                            Err(err) => {
+                                log::emit(log::WARN, &format!("moe text table rejected: {err:?}"))
+                            }
+                        }
+                    }
+                }
                 Err(err) => {
                     log::emit(log::WARN, &format!("moe container unreadable: {err}"))
                 }

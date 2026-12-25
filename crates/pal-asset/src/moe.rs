@@ -411,6 +411,131 @@ impl MoeTables {
     }
 }
 
+/// Magic of a standalone compiler-constants file exported by the user.
+pub const MOE_COMPILER_TABLE_MAGIC: [u8; 8] = *b"XMOECMP\0";
+pub const MOE_COMPILER_TABLE_VERSION: u32 = 1;
+const MOE_COMPILER_TABLE_HEADER_LEN: usize = 8 + 4 * 4;
+/// Length of the hash table used by the record length/key derivation.
+pub const MOE_COMPILER_HASH_LEN: usize = 512;
+/// Number of constant dwords baked into the generated key-transform stubs.
+pub const MOE_COMPILER_STUB_CONSTANTS: usize = 1024;
+
+/// The two constant tables the runtime compiler (`XmoeCompiler.dll`) uses to
+/// frame and decrypt the `Sena.bin` text records. Like [`MoeTables`], these
+/// are supplied by the host from its own copy of the patch; the crate ships
+/// no table bytes.
+#[derive(Clone, Debug)]
+pub struct MoeCompilerTables {
+    /// 512-byte hash table at RVA `0x2E838` (dump offset `0x2D838`). The
+    /// four byte lookups over it give `H(v)`: `H(B) ^ A` is a record's payload
+    /// length and `H(!B) ^ C` is its lookup key.
+    pub hash_table: Vec<u8>,
+    /// 1024 dwords at RVA `0x2D838` read by the generated key-transform
+    /// stubs as opaque constants.
+    pub stub_constants: Vec<u32>,
+}
+
+impl MoeCompilerTables {
+    pub fn validate(&self) -> Result<(), MoeError> {
+        if self.hash_table.len() != MOE_COMPILER_HASH_LEN {
+            return Err(MoeError::Schema("compiler hash table must be 512 bytes"));
+        }
+        if self.stub_constants.len() != MOE_COMPILER_STUB_CONSTANTS {
+            return Err(MoeError::Schema("compiler stub constants must be 1024 dwords"));
+        }
+        Ok(())
+    }
+
+    fn checksum(&self) -> u32 {
+        let mut sum = 0u32;
+        for byte in &self.hash_table {
+            sum = sum.wrapping_add(*byte as u32);
+        }
+        for word in &self.stub_constants {
+            for byte in word.to_le_bytes() {
+                sum = sum.wrapping_add(byte as u32);
+            }
+        }
+        sum
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>, MoeError> {
+        self.validate()?;
+        let mut out = Vec::with_capacity(
+            MOE_COMPILER_TABLE_HEADER_LEN
+                + self.hash_table.len()
+                + self.stub_constants.len() * 4,
+        );
+        out.extend_from_slice(&MOE_COMPILER_TABLE_MAGIC);
+        out.extend_from_slice(&MOE_COMPILER_TABLE_VERSION.to_le_bytes());
+        out.extend_from_slice(&(self.hash_table.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(self.stub_constants.len() as u32).to_le_bytes());
+        out.extend_from_slice(&self.checksum().to_le_bytes());
+        out.extend_from_slice(&self.hash_table);
+        for word in &self.stub_constants {
+            out.extend_from_slice(&word.to_le_bytes());
+        }
+        Ok(out)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, MoeError> {
+        if bytes.len() < MOE_COMPILER_TABLE_HEADER_LEN {
+            return Err(MoeError::Table("truncated compiler table header"));
+        }
+        if bytes[..8] != MOE_COMPILER_TABLE_MAGIC[..] {
+            return Err(MoeError::Table("bad compiler table magic"));
+        }
+        let word = |at: usize| {
+            u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+        };
+        if word(8) != MOE_COMPILER_TABLE_VERSION {
+            return Err(MoeError::Table("unsupported compiler table version"));
+        }
+        let hash_len = word(12) as usize;
+        let const_count = word(16) as usize;
+        let checksum = word(20);
+        let expected = MOE_COMPILER_TABLE_HEADER_LEN
+            .saturating_add(hash_len)
+            .saturating_add(const_count.saturating_mul(4));
+        if bytes.len() != expected {
+            return Err(MoeError::Table("compiler table length mismatch"));
+        }
+        let mut pos = MOE_COMPILER_TABLE_HEADER_LEN;
+        let hash_table = bytes[pos..pos + hash_len].to_vec();
+        pos += hash_len;
+        let mut stub_constants = Vec::with_capacity(const_count);
+        for _ in 0..const_count {
+            stub_constants.push(u32::from_le_bytes([
+                bytes[pos],
+                bytes[pos + 1],
+                bytes[pos + 2],
+                bytes[pos + 3],
+            ]));
+            pos += 4;
+        }
+        let tables = Self {
+            hash_table,
+            stub_constants,
+        };
+        tables.validate()?;
+        if tables.checksum() != checksum {
+            return Err(MoeError::Table("compiler table checksum mismatch"));
+        }
+        Ok(tables)
+    }
+
+    pub fn read(path: &std::path::Path) -> Result<Self, MoeError> {
+        let bytes =
+            std::fs::read(path).map_err(|_| MoeError::Table("cannot read compiler table file"))?;
+        Self::decode(&bytes)
+    }
+
+    pub fn write(&self, path: &std::path::Path) -> Result<(), MoeError> {
+        std::fs::write(path, self.encode()?)
+            .map_err(|_| MoeError::Table("cannot write compiler table file"))
+    }
+}
+
 /// The decrypted 24-byte file header. Only the magic, the entry count and the
 /// payload length have an established meaning; the last three words are kept
 /// opaque until native evidence identifies them.
@@ -657,6 +782,78 @@ pub fn lz_decode(input: &[u8], expected_len: usize) -> Result<Vec<u8>, MoeError>
     Ok(out)
 }
 
+/// Decrypts an LZ4 block-format stream, as produced by the compiler path for
+/// `Sena.bin`.
+///
+/// The routine at `koikake_chs.dll` RVA `0x4030` is a standard LZ4 block
+/// decoder: a token byte holds a literal length in its high nibble and a match
+/// length in its low nibble (both extended by `0xFF` chains when the nibble is
+/// 15), literals are followed by a 16-bit little-endian back-reference offset
+/// and a match length of `nibble + 4`. The output must reach `expected_len`
+/// exactly; the `Sena.bin` record's `unpacked_size` gives that bound.
+pub fn lz4_decode(input: &[u8], expected_len: usize) -> Result<Vec<u8>, MoeError> {
+    let mut out: Vec<u8> = Vec::with_capacity(expected_len);
+    let mut pos = 0usize;
+    while pos < input.len() {
+        let token = input[pos];
+        pos += 1;
+        let mut literals = (token >> 4) as usize;
+        if literals == 15 {
+            loop {
+                let byte = take(input, &mut pos)?;
+                literals = literals
+                    .checked_add(byte as usize)
+                    .ok_or(MoeError::Lz("LZ4 literal length overflow"))?;
+                if byte != 0xFF {
+                    break;
+                }
+            }
+        }
+        if pos + literals > input.len() {
+            return Err(MoeError::Lz("LZ4 literal run truncated"));
+        }
+        if out.len() + literals > expected_len {
+            return Err(MoeError::Lz("LZ4 literal run exceeds expected length"));
+        }
+        out.extend_from_slice(&input[pos..pos + literals]);
+        pos += literals;
+        if pos == input.len() {
+            break;
+        }
+        if pos + 2 > input.len() {
+            return Err(MoeError::Lz("LZ4 offset truncated"));
+        }
+        let offset = u16::from_le_bytes([input[pos], input[pos + 1]]) as usize;
+        pos += 2;
+        let mut match_len = (token & 0x0F) as usize + 4;
+        if (token & 0x0F) == 15 {
+            loop {
+                let byte = take(input, &mut pos)?;
+                match_len = match_len
+                    .checked_add(byte as usize)
+                    .ok_or(MoeError::Lz("LZ4 match length overflow"))?;
+                if byte != 0xFF {
+                    break;
+                }
+            }
+        }
+        if offset == 0 || offset > out.len() {
+            return Err(MoeError::Lz("LZ4 offset outside output"));
+        }
+        if out.len() + match_len > expected_len {
+            return Err(MoeError::Lz("LZ4 match exceeds expected length"));
+        }
+        for _ in 0..match_len {
+            let byte = out[out.len() - offset];
+            out.push(byte);
+        }
+    }
+    if out.len() != expected_len {
+        return Err(MoeError::Lz("LZ4 expansion length mismatch"));
+    }
+    Ok(out)
+}
+
 /// Decrypts a packed resource body in place.
 ///
 /// The index cipher only protects the header and the trailing index; bodies
@@ -665,8 +862,12 @@ pub fn lz_decode(input: &[u8], expected_len: usize) -> Result<Vec<u8>, MoeError>
 /// seed word and the packed length. Verified byte for byte against two live
 /// Frida captures of the running patch.
 ///
-/// Non-image payloads (`Sena.bin`, where `unpacked_size < packed_size`) do
-/// not use this transformation and are left to the host.
+/// Only whole eight-byte groups are transformed (`packed_size / 8` of them),
+/// so a trailing 1..7 bytes stay untouched, as in the native loop.
+///
+/// Every resource body uses this layer. Image bodies are then bitmaps; the
+/// `Sena.bin` text resource (`unpacked_size < packed_size`) is an LZ4 block
+/// stream (see [`lz4_decode`]) that expands to the compiler's record list.
 pub fn decrypt_resource_body(body: &mut [u8], packed_size: u32, seed_word: u32) {
     const STATE: u32 = 0xA73C_5F9D;
     const STEP: u32 = 0x31DB_0ADD;
@@ -760,6 +961,733 @@ impl MoeIndex {
         }
         let resources = parse_index_records(&expanded, header.entry_count)?;
         Ok(Self { header, resources })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sena.bin text table: record framing, key transform and payload keystream
+// ---------------------------------------------------------------------------
+
+/// LCG parameters used by the native stub generator (`rand()` from the MSVC
+/// runtime): `state = state * A + C`.
+const KEYGEN_LCG_A: u32 = 0x41C6_4E6D;
+const KEYGEN_LCG_C: u32 = 0x3039;
+/// Preferred-base address of the constant table baked into the generated
+/// stubs. Only the bytes of the generated code depend on it; the interpreter
+/// treats it as an opaque base for the constant-table loads.
+const KEYGEN_TABLE_ADDR: u32 = 0x6684_D838;
+const KEYGEN_STUB_CAPACITY: usize = 0x80;
+
+struct StubGen {
+    buf: [u8; KEYGEN_STUB_CAPACITY],
+    cur: usize,
+    state: u32,
+    table_addr: u32,
+}
+
+impl StubGen {
+    fn new() -> Self {
+        Self {
+            buf: [0u8; KEYGEN_STUB_CAPACITY],
+            cur: 0,
+            state: 0,
+            table_addr: KEYGEN_TABLE_ADDR,
+        }
+    }
+
+    fn step(&mut self) -> (u32, u32) {
+        let old = self.state;
+        let new = old.wrapping_mul(KEYGEN_LCG_A).wrapping_add(KEYGEN_LCG_C);
+        self.state = new;
+        (old, new)
+    }
+
+    fn bit(&mut self) -> bool {
+        let (old, new) = self.step();
+        (((old >> 16) ^ new) & 1) != 0
+    }
+
+    fn idx6(&mut self) -> usize {
+        let (old, new) = self.step();
+        (((old >> 16) ^ (old << 16) ^ new) % 6) as usize
+    }
+
+    fn idx8(&mut self) -> usize {
+        let (old, new) = self.step();
+        (((old >> 16) ^ new) & 7) as usize
+    }
+
+    fn idx3(&mut self) -> usize {
+        let (old, new) = self.step();
+        (((old >> 16) ^ (old << 16) ^ new) % 3) as usize
+    }
+
+    fn rnd32(&mut self) -> u32 {
+        let (old, new) = self.step();
+        (old >> 16) ^ (old << 16) ^ new
+    }
+
+    /// Mirrors the native emitter: room is checked before any byte is written.
+    fn emit(&mut self, data: &[u8]) -> bool {
+        if self.cur + data.len() > KEYGEN_STUB_CAPACITY {
+            return false;
+        }
+        self.buf[self.cur..self.cur + data.len()].copy_from_slice(data);
+        self.cur += data.len();
+        true
+    }
+
+    /// Leaf expression (`0x88b0`).
+    fn leaf(&mut self) -> bool {
+        match self.idx3() {
+            0 => {
+                if !self.emit(&[0xBE]) {
+                    return false;
+                }
+                if !self.emit(&self.table_addr.to_le_bytes()) {
+                    return false;
+                }
+                if !self.emit(&[0x8B, 0x86]) {
+                    return false;
+                }
+                let (old, new) = self.step();
+                let disp = ((new << 2) ^ (old >> 14)) & 0xFFC;
+                self.emit(&disp.to_le_bytes())
+            }
+            1 => {
+                if !self.emit(&[0xB8]) {
+                    return false;
+                }
+                let imm = self.rnd32();
+                self.emit(&imm.to_le_bytes())
+            }
+            _ => self.emit(&[0x8B, 0xC7]),
+        }
+    }
+
+    /// Binary expression node (`0x8290`): `push ebx; A; mov ebx,eax; B; op; pop ebx`.
+    fn gen_8290(&mut self, depth: usize) -> bool {
+        if depth == 1 {
+            return self.leaf();
+        }
+        if !self.emit(&[0x53]) {
+            return false;
+        }
+        let ok = if self.bit() {
+            self.gen_8290(depth - 1)
+        } else {
+            self.gen_8500(depth - 1)
+        };
+        if !ok {
+            return false;
+        }
+        if !self.emit(&[0x89, 0xC3]) {
+            return false;
+        }
+        let ok = if self.bit() {
+            self.gen_8290(depth - 1)
+        } else {
+            self.gen_8500(depth - 1)
+        };
+        if !ok {
+            return false;
+        }
+        const BLOCKS: [&[u8]; 6] = [
+            &[0x01, 0xD8],
+            &[0xF7, 0xD8, 0x01, 0xD8],
+            &[0x0F, 0xAF, 0xC3],
+            &[0x51, 0x89, 0xD9, 0x83, 0xE1, 0x0F, 0xD3, 0xE8, 0x59],
+            &[0x51, 0x89, 0xD9, 0x83, 0xE1, 0x0F, 0xD3, 0xE0, 0x59],
+            &[0x29, 0xD8],
+        ];
+        let block = BLOCKS[self.idx6()];
+        if !self.emit(block) {
+            return false;
+        }
+        self.emit(&[0x5B])
+    }
+
+    /// Unary expression node (`0x8500`).
+    fn gen_8500(&mut self, depth: usize) -> bool {
+        if depth == 1 {
+            return self.leaf();
+        }
+        let ok = if self.bit() {
+            self.gen_8290(depth - 1)
+        } else {
+            self.gen_8500(depth - 1)
+        };
+        if !ok {
+            return false;
+        }
+        match self.idx8() {
+            0 => {
+                let op = if self.bit() { 0x05 } else { 0x2D };
+                if !self.emit(&[op]) {
+                    return false;
+                }
+                let imm = self.rnd32();
+                self.emit(&imm.to_le_bytes())
+            }
+            1 => self.emit(&[0xF7, 0xD8]),
+            2 => self.emit(&[0x40]),
+            3 => {
+                if !self.emit(&[0x35]) {
+                    return false;
+                }
+                let imm = self.rnd32();
+                self.emit(&imm.to_le_bytes())
+            }
+            4 => self.emit(&[0x48]),
+            5 => self.emit(&[0xF7, 0xD0]),
+            6 => self.emit(&[
+                0x53, 0x89, 0xC3, 0x81, 0xE3, 0xAA, 0xAA, 0xAA, 0xAA, 0x25, 0x55, 0x55, 0x55,
+                0x55, 0xD1, 0xEB, 0xD1, 0xE0, 0x09, 0xD8, 0x5B,
+            ]),
+            _ => {
+                let mut block = Vec::with_capacity(13);
+                block.push(0xBE);
+                block.extend_from_slice(&self.table_addr.to_le_bytes());
+                block.push(0x25);
+                block.extend_from_slice(&0x3FFu32.to_le_bytes());
+                block.extend_from_slice(&[0x8B, 0x04, 0x86]);
+                self.emit(&block)
+            }
+        }
+    }
+
+    /// Generates the stub for slot `idx` (`0x8a10`): try depth 5, shrink on
+    /// overflow, keeping the same LCG stream across retries.
+    fn gen_stub(&mut self, idx: u32) -> Option<Vec<u8>> {
+        self.state = idx;
+        let mut depth = 5usize;
+        loop {
+            self.cur = 0;
+            let mut ok = self.emit(&[0x57, 0x56, 0x53, 0x51, 0x52, 0x8B, 0xF9, 0x8B, 0xC0]);
+            if ok {
+                ok = self.gen_8290(depth);
+            }
+            if ok {
+                ok = self.emit(&[0x5A, 0x59, 0x5B, 0x5E, 0x5F]);
+            }
+            if ok && self.emit(&[0xC3]) {
+                return Some(self.buf[..self.cur].to_vec());
+            }
+            depth = depth.checked_sub(1)?;
+            if depth == 0 {
+                return None;
+            }
+        }
+    }
+}
+
+/// Generates the 512 key-transform stubs exactly like the native generator.
+pub fn generate_key_stubs(compiler: &MoeCompilerTables) -> Result<Vec<Vec<u8>>, MoeError> {
+    compiler.validate()?;
+    let mut gen = StubGen::new();
+    let mut stubs = Vec::with_capacity(512);
+    for idx in 0..512u32 {
+        let stub = gen
+            .gen_stub(idx)
+            .ok_or(MoeError::Schema("key stub generation failed"))?;
+        stubs.push(stub);
+    }
+    Ok(stubs)
+}
+
+/// Interprets one generated stub with the given `ecx` argument.
+pub fn run_key_stub(
+    code: &[u8],
+    arg: u32,
+    constants: &[u32],
+) -> Result<u32, MoeError> {
+    let bad = || MoeError::Schema("malformed key stub");
+    let mut eax = 0u32;
+    let mut ebx = 0u32;
+    let mut ecx = arg;
+    let mut edx = 0u32;
+    let mut esi = 0u32;
+    let mut edi = 0u32;
+    let mut stack: Vec<u32> = Vec::new();
+    let mut pc = 0usize;
+    let word = |code: &[u8], at: usize| -> Result<u32, MoeError> {
+        let bytes = code.get(at..at + 4).ok_or_else(bad)?;
+        Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    };
+    while pc < code.len() {
+        let op = code[pc];
+        match op {
+            0x57 => {
+                stack.push(edi);
+                pc += 1;
+            }
+            0x56 => {
+                stack.push(esi);
+                pc += 1;
+            }
+            0x53 => {
+                stack.push(ebx);
+                pc += 1;
+            }
+            0x51 => {
+                stack.push(ecx);
+                pc += 1;
+            }
+            0x52 => {
+                stack.push(edx);
+                pc += 1;
+            }
+            0x5F => {
+                edi = stack.pop().ok_or_else(bad)?;
+                pc += 1;
+            }
+            0x5E => {
+                esi = stack.pop().ok_or_else(bad)?;
+                pc += 1;
+            }
+            0x5B => {
+                ebx = stack.pop().ok_or_else(bad)?;
+                pc += 1;
+            }
+            0x59 => {
+                ecx = stack.pop().ok_or_else(bad)?;
+                pc += 1;
+            }
+            0x5A => {
+                edx = stack.pop().ok_or_else(bad)?;
+                pc += 1;
+            }
+            0xC3 => return Ok(eax),
+            0x8B => {
+                let next = *code.get(pc + 1).ok_or_else(bad)?;
+                match next {
+                    0xF9 => {
+                        edi = ecx;
+                        pc += 2;
+                    }
+                    0xC0 => {
+                        // mov eax, eax (no-op)
+                        pc += 2;
+                    }
+                    0xC7 => {
+                        eax = edi;
+                        pc += 2;
+                    }
+                    0x86 => {
+                        let disp = word(code, pc + 2)? as usize;
+                        if disp % 4 != 0 || disp >= 4096 {
+                            return Err(bad());
+                        }
+                        eax = *constants.get(disp / 4).ok_or_else(bad)?;
+                        pc += 6;
+                    }
+                    0x04 => {
+                        if *code.get(pc + 2).ok_or_else(bad)? != 0x86 {
+                            return Err(bad());
+                        }
+                        eax = *constants.get((eax & 0x3FF) as usize).ok_or_else(bad)?;
+                        pc += 3;
+                    }
+                    _ => return Err(bad()),
+                }
+            }
+            0x89 => {
+                let next = *code.get(pc + 1).ok_or_else(bad)?;
+                match next {
+                    0xC3 => {
+                        ebx = eax;
+                        pc += 2;
+                    }
+                    0xD9 => {
+                        ecx = ebx;
+                        pc += 2;
+                    }
+                    _ => return Err(bad()),
+                }
+            }
+            0x83 => {
+                if *code.get(pc + 1).ok_or_else(bad)? != 0xE1 {
+                    return Err(bad());
+                }
+                ecx &= *code.get(pc + 2).ok_or_else(bad)? as u32;
+                pc += 3;
+            }
+            0xD3 => {
+                let next = *code.get(pc + 1).ok_or_else(bad)?;
+                let shift = ecx & 31;
+                match next {
+                    0xE0 => eax = eax.wrapping_shl(shift),
+                    0xE8 => eax = eax.wrapping_shr(shift),
+                    _ => return Err(bad()),
+                }
+                pc += 2;
+            }
+            0x0F => {
+                if code.get(pc + 1..pc + 3) != Some(&[0xAF, 0xC3][..]) {
+                    return Err(bad());
+                }
+                eax = eax.wrapping_mul(ebx);
+                pc += 3;
+            }
+            0xF7 => {
+                let next = *code.get(pc + 1).ok_or_else(bad)?;
+                match next {
+                    0xD8 => eax = eax.wrapping_neg(),
+                    0xD0 => eax = !eax,
+                    _ => return Err(bad()),
+                }
+                pc += 2;
+            }
+            0x01 => {
+                if *code.get(pc + 1).ok_or_else(bad)? != 0xD8 {
+                    return Err(bad());
+                }
+                eax = eax.wrapping_add(ebx);
+                pc += 2;
+            }
+            0x29 => {
+                if *code.get(pc + 1).ok_or_else(bad)? != 0xD8 {
+                    return Err(bad());
+                }
+                eax = eax.wrapping_sub(ebx);
+                pc += 2;
+            }
+            0x40 => {
+                eax = eax.wrapping_add(1);
+                pc += 1;
+            }
+            0x48 => {
+                eax = eax.wrapping_sub(1);
+                pc += 1;
+            }
+            0xBE => {
+                esi = word(code, pc + 1)?;
+                pc += 5;
+            }
+            0xB8 => {
+                eax = word(code, pc + 1)?;
+                pc += 5;
+            }
+            0x35 => {
+                eax ^= word(code, pc + 1)?;
+                pc += 5;
+            }
+            0x05 => {
+                eax = eax.wrapping_add(word(code, pc + 1)?);
+                pc += 5;
+            }
+            0x2D => {
+                eax = eax.wrapping_sub(word(code, pc + 1)?);
+                pc += 5;
+            }
+            0x25 => {
+                eax &= word(code, pc + 1)?;
+                pc += 5;
+            }
+            0x81 => {
+                if *code.get(pc + 1).ok_or_else(bad)? != 0xE3 {
+                    return Err(bad());
+                }
+                ebx &= word(code, pc + 2)?;
+                pc += 6;
+            }
+            0xD1 => {
+                let next = *code.get(pc + 1).ok_or_else(bad)?;
+                match next {
+                    0xEB => ebx >>= 1,
+                    0xE0 => eax = eax.wrapping_shl(1),
+                    _ => return Err(bad()),
+                }
+                pc += 2;
+            }
+            0x09 => {
+                if *code.get(pc + 1).ok_or_else(bad)? != 0xD8 {
+                    return Err(bad());
+                }
+                eax |= ebx;
+                pc += 2;
+            }
+            _ => return Err(bad()),
+        }
+    }
+    Err(bad())
+}
+
+// ---- modified BLAKE2b keystream (XmoeCompiler RVA 0x1530) ----
+
+const BLAKE2B_IV: [u64; 8] = [
+    0x6a09_e667_f3bc_c908,
+    0xbb67_ae85_84ca_a73b,
+    0x3c6e_f372_fe94_f82b,
+    0xa54f_f53a_5f1d_36f1,
+    0x510e_527f_ade6_82d1,
+    0x9b05_688c_2b3e_6c1f,
+    0x1f83_d9ab_fb41_bd6b,
+    0x5be0_cd19_137e_2179,
+];
+
+const BLAKE2B_SIGMA: [[usize; 16]; 10] = [
+    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+    [14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3],
+    [11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4],
+    [7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8],
+    [9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13],
+    [2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9],
+    [12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11],
+    [13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10],
+    [6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5],
+    [10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0],
+];
+
+fn blake2b_g(v: &mut [u64; 16], a: usize, b: usize, c: usize, d: usize, x: u64, y: u64) {
+    v[a] = v[a].wrapping_add(v[b]).wrapping_add(x);
+    v[d] = (v[d] ^ v[a]).rotate_right(32);
+    v[c] = v[c].wrapping_add(v[d]);
+    v[b] = (v[b] ^ v[c]).rotate_right(24);
+    v[a] = v[a].wrapping_add(v[b]).wrapping_add(y);
+    v[d] = (v[d] ^ v[a]).rotate_right(16);
+    v[c] = v[c].wrapping_add(v[d]);
+    v[b] = (v[b] ^ v[c]).rotate_right(63);
+}
+
+fn blake2b_compress(
+    h: &[u64; 8],
+    block: &[u8; 128],
+    t0: u64,
+    t1: u64,
+    f0: u64,
+    f1: u64,
+) -> [u64; 8] {
+    let mut m = [0u64; 16];
+    for (i, word) in m.iter_mut().enumerate() {
+        let bytes = &block[i * 8..i * 8 + 8];
+        *word = u64::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]);
+    }
+    let mut v = [0u64; 16];
+    v[..8].copy_from_slice(h);
+    v[8..].copy_from_slice(&BLAKE2B_IV);
+    v[12] ^= t0;
+    v[13] ^= t1;
+    v[14] ^= f0;
+    v[15] ^= f1;
+    for round in 0..12 {
+        let s = &BLAKE2B_SIGMA[round % 10];
+        blake2b_g(&mut v, 0, 4, 8, 12, m[s[0]], m[s[1]]);
+        blake2b_g(&mut v, 1, 5, 9, 13, m[s[2]], m[s[3]]);
+        blake2b_g(&mut v, 2, 6, 10, 14, m[s[4]], m[s[5]]);
+        blake2b_g(&mut v, 3, 7, 11, 15, m[s[6]], m[s[7]]);
+        blake2b_g(&mut v, 0, 5, 10, 15, m[s[8]], m[s[9]]);
+        blake2b_g(&mut v, 1, 6, 11, 12, m[s[10]], m[s[11]]);
+        blake2b_g(&mut v, 2, 7, 8, 13, m[s[12]], m[s[13]]);
+        blake2b_g(&mut v, 3, 4, 9, 14, m[s[14]], m[s[15]]);
+    }
+    let mut out = [0u64; 8];
+    for i in 0..8 {
+        out[i] = h[i] ^ v[i] ^ v[i + 8];
+    }
+    out
+}
+
+fn blake2b_state(param: [u64; 8]) -> [u64; 8] {
+    let mut h = BLAKE2B_IV;
+    for i in 0..8 {
+        h[i] ^= param[i];
+    }
+    h
+}
+
+fn write_digest(dst: &mut [u8], digest: &[u64; 8]) {
+    for (i, word) in digest.iter().enumerate() {
+        dst[i * 8..i * 8 + 8].copy_from_slice(&word.to_le_bytes());
+    }
+}
+
+/// Precomputed state for the `Sena.bin` text cipher: the 512 generated
+/// key-transform stubs, the hash table and the constant BLAKE2b digests.
+pub struct MoeTextCrypto {
+    stubs: Vec<Vec<u8>>,
+    constants: Vec<u32>,
+    hash_table: Vec<u8>,
+    slot0_state: [u64; 8],
+    outer_state: [u64; 8],
+    empty_digests: [[u64; 8]; 3],
+}
+
+impl MoeTextCrypto {
+    pub fn new(compiler: &MoeCompilerTables) -> Result<Self, MoeError> {
+        compiler.validate()?;
+        let stubs = generate_key_stubs(compiler)?;
+        let slot0_state = blake2b_state([0x204_0040, 0, 0x4000, 0, 0, 0, 0, 0]);
+        let outer_state = blake2b_state([0x204_0040, 0, 0x4001, 0, 0, 0, 0, 0]);
+        let mut empty_digests = [[0u64; 8]; 3];
+        for (index, digest) in empty_digests.iter_mut().enumerate() {
+            let slot = (index + 1) as u64;
+            let state = blake2b_state([0x204_0040, slot, 0x4000, 0, 0, 0, 0, 0]);
+            let f1 = if slot == 3 { u64::MAX } else { 0 };
+            *digest = blake2b_compress(&state, &[0u8; 128], 0, 0, u64::MAX, f1);
+        }
+        Ok(Self {
+            stubs,
+            constants: compiler.stub_constants.clone(),
+            hash_table: compiler.hash_table.clone(),
+            slot0_state,
+            outer_state,
+            empty_digests,
+        })
+    }
+
+    /// The four-lookup hash `H(v)` over the 512-byte compiler table.
+    pub fn hash_word(&self, value: u32) -> u32 {
+        let table = &self.hash_table;
+        let b0 = table[(value & 0xFF) as usize] as u32;
+        let b1 = table[(((value >> 3) << 2) & 0x1FF) as usize] as u32;
+        let b2 = table[((value.wrapping_mul(6) ^ 0xFFFF_FF42) & 0x1FF) as usize] as u32;
+        let b3 = table[(value & 0x1FF) as usize] as u32;
+        b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+    }
+
+    /// Runs the two-stub key transform (`0x81e0`): returns `(k1, k2)` where
+    /// `k1` is the value written back through the key pointer (with its
+    /// zero-low-byte fix) and `k2` is the return value (with its high/low
+    /// word equality fix).
+    pub fn key_pair(&self, key: u32) -> Result<(u32, u32), MoeError> {
+        let idx = (key & 0x1FF) as usize;
+        let stub = self.stubs.get(idx).ok_or(MoeError::Schema("key stub missing"))?;
+        let mut k1 = run_key_stub(stub, key >> 7, &self.constants)?;
+        if k1 & 0xFF == 0 {
+            k1 = k1.wrapping_add(1);
+        }
+        let mut k2 = run_key_stub(stub, !(key >> 7), &self.constants)?;
+        let hi = k2 >> 16;
+        let lo = k2 & 0xFFFF;
+        if hi == lo {
+            k2 = (hi << 16) | ((lo + 1) & 0xFFFF);
+        }
+        Ok((k1, k2))
+    }
+
+    /// The 64-byte keystream block for `(k1, id)`.
+    pub fn keystream(&self, k1: u32, ident: u32) -> [u8; 64] {
+        let mut block0 = [0u8; 128];
+        block0[..4].copy_from_slice(&k1.to_le_bytes());
+        block0[4..8].copy_from_slice(&ident.to_le_bytes());
+        let h0 = blake2b_compress(&self.slot0_state, &block0, 8, 0, u64::MAX, 0);
+
+        let mut b1 = [0u8; 128];
+        write_digest(&mut b1[..64], &h0);
+        write_digest(&mut b1[64..], &self.empty_digests[0]);
+        let ho = blake2b_compress(&self.outer_state, &b1, 0x80, 0, 0, 0);
+
+        let mut b2 = [0u8; 128];
+        write_digest(&mut b2[..64], &self.empty_digests[1]);
+        write_digest(&mut b2[64..], &self.empty_digests[2]);
+        let ho = blake2b_compress(&ho, &b2, 0x100, 0, u64::MAX, u64::MAX);
+
+        let mut out = [0u8; 64];
+        write_digest(&mut out, &ho);
+        out
+    }
+
+    /// Decrypts (or re-encrypts: every step is XOR) a record payload in place.
+    pub fn decrypt_payload(&self, payload: &mut [u8], key: u32, ident: u32) -> Result<(), MoeError> {
+        let (k1, k2) = self.key_pair(key)?;
+        let ks = self.keystream(k1, ident);
+        let c = (k1 & 0xFF) as u8;
+        for (i, byte) in payload.iter_mut().enumerate() {
+            *byte ^= c ^ ks[i & 63];
+        }
+        let idx1 = (k2 & 0xFFFF) as usize;
+        if idx1 < payload.len() {
+            payload[idx1] ^= ((k1 >> 16) & 0xFF) as u8;
+        }
+        let idx2 = (k2 >> 16) as usize;
+        if idx2 < payload.len() {
+            payload[idx2] ^= ((k1 >> 8) & 0xFF) as u8;
+        }
+        Ok(())
+    }
+}
+
+/// Decoded `Sena.bin` text table: lookup key (the runtime text id) to GBK text.
+#[derive(Clone, Debug, Default)]
+pub struct MoeSenaTable {
+    entries: HashMap<u32, String>,
+}
+
+impl MoeSenaTable {
+    /// Decodes `Sena.bin` from a `.moe` container end to end: index lookup,
+    /// body cipher, LZ4 expansion, record framing and payload decryption.
+    pub fn open(
+        raw: &[u8],
+        tables: &MoeTables,
+        compiler: &MoeCompilerTables,
+    ) -> Result<Self, MoeError> {
+        let index = MoeIndex::open(raw, tables)?;
+        let resource = index
+            .resources
+            .iter()
+            .find(|resource| resource.name == "Sena.bin")
+            .ok_or(MoeError::Schema("Sena.bin resource missing"))?;
+        let start = resource.offset as usize;
+        let end = start
+            .checked_add(resource.packed_size as usize)
+            .filter(|end| *end <= raw.len())
+            .ok_or(MoeError::Schema("Sena.bin body out of range"))?;
+        let mut body = raw[start..end].to_vec();
+        decrypt_resource_body(&mut body, resource.packed_size, resource.seed);
+        let plain = lz4_decode(&body, resource.unpacked_size as usize)?;
+        Self::parse(&plain, compiler)
+    }
+
+    /// Parses the expanded compiler input: a 4-byte header followed by
+    /// records `[A, B, C, payload]`, with `len = H(B) ^ A` and key
+    /// `C ^ H(!B)`.
+    pub fn parse(plain: &[u8], compiler: &MoeCompilerTables) -> Result<Self, MoeError> {
+        let crypto = MoeTextCrypto::new(compiler)?;
+        if plain.len() < 4 {
+            return Err(MoeError::Schema("Sena.bin input shorter than its header"));
+        }
+        let mut entries = HashMap::new();
+        let mut pos = 4usize;
+        while pos < plain.len() {
+            if pos + 12 > plain.len() {
+                return Err(MoeError::Schema("Sena.bin record header truncated"));
+            }
+            let word = |at: usize| {
+                u32::from_le_bytes([plain[at], plain[at + 1], plain[at + 2], plain[at + 3]])
+            };
+            let a = word(pos);
+            let b = word(pos + 4);
+            let c = word(pos + 8);
+            let len = (crypto.hash_word(b) ^ a) as usize;
+            let payload_start = pos + 12;
+            let payload_end = payload_start
+                .checked_add(len)
+                .filter(|end| *end <= plain.len())
+                .ok_or(MoeError::Schema("Sena.bin payload exceeds input"))?;
+            let key = c ^ crypto.hash_word(!b);
+            let mut payload = plain[payload_start..payload_end].to_vec();
+            crypto.decrypt_payload(&mut payload, b, key)?;
+            if let Ok(text) = Nls::Gbk.decode(&payload) {
+                entries.insert(key, text);
+            }
+            pos = payload_end;
+        }
+        Ok(Self { entries })
+    }
+
+    pub fn lookup(&self, id: u32) -> Option<&str> {
+        self.entries.get(&id).map(String::as_str)
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
     }
 }
 
@@ -1124,6 +2052,234 @@ mod tests {
             let mut body = cipher.to_vec();
             decrypt_resource_body(&mut body, packed_size, seed);
             assert_eq!(body.as_slice(), &PLAIN[..]);
+        }
+    }
+
+    /// Synthetic compiler constants: no byte comes from the shipped patch.
+    fn test_compiler_tables() -> MoeCompilerTables {
+        MoeCompilerTables {
+            hash_table: (0..MOE_COMPILER_HASH_LEN)
+                .map(|i| (i * 37 + 11) as u8)
+                .collect(),
+            stub_constants: (0..MOE_COMPILER_STUB_CONSTANTS)
+                .map(|i| (i as u32).wrapping_mul(2_654_435_761) ^ 0x9E37_79B9)
+                .collect(),
+        }
+    }
+
+    /// Minimal LZ4 literal-only encoder for building test streams.
+    fn literal_lz4(data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        if data.len() < 15 {
+            out.push((data.len() as u8) << 4);
+            out.extend_from_slice(data);
+            return out;
+        }
+        out.push(0xF0);
+        let mut rest = data.len() - 15;
+        while rest >= 255 {
+            out.push(255);
+            rest -= 255;
+        }
+        out.push(rest as u8);
+        out.extend_from_slice(data);
+        out
+    }
+
+    /// Inverse of [`decrypt_resource_body`] for synthetic fixtures.
+    fn encrypt_resource_body(plain: &mut [u8], packed_size: u32, seed_word: u32) {
+        const STATE: u32 = 0xA73C_5F9D;
+        const STEP: u32 = 0x31DB_0ADD;
+        const SEED_XOR: u32 = 0xFEC9_753E;
+        let seed = seed_word.wrapping_add(packed_size) ^ SEED_XOR;
+        let mut left = STATE;
+        let mut right = STATE;
+        let mut prev_left = seed;
+        let mut prev_right = seed;
+        for chunk in plain.chunks_exact_mut(8) {
+            left = left.wrapping_sub(STEP) ^ prev_left;
+            right = right.wrapping_sub(STEP) ^ prev_right;
+            let p0 = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            let p1 = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+            chunk[..4].copy_from_slice(&(left ^ p0).to_le_bytes());
+            chunk[4..8].copy_from_slice(&(right ^ p1).to_le_bytes());
+            prev_left = p0;
+            prev_right = p1;
+        }
+    }
+
+    #[test]
+    fn lz4_decodes_literals_and_overlapping_matches() {
+        assert_eq!(
+            lz4_decode(&[0x30, b'a', b'b', b'c'], 3).unwrap().as_slice(),
+            &b"abc"[..]
+        );
+        let input = [0x32, b'a', b'b', b'c', 0x03, 0x00];
+        assert_eq!(
+            lz4_decode(&input, 9).unwrap().as_slice(),
+            &b"abcabcabc"[..]
+        );
+    }
+
+    #[test]
+    fn lz4_decodes_extended_literal_lengths() {
+        let data: Vec<u8> = (0..300u32).map(|i| (i % 251) as u8).collect();
+        let encoded = literal_lz4(&data);
+        assert_eq!(lz4_decode(&encoded, data.len()).unwrap(), data);
+    }
+
+    #[test]
+    fn lz4_rejects_bad_offsets_truncation_and_length_mismatch() {
+        assert!(lz4_decode(&[0x32, b'a', b'b', b'c', 0x00, 0x00], 9).is_err());
+        assert!(lz4_decode(&[0x32, b'a', b'b', b'c', 0x09, 0x00], 9).is_err());
+        assert!(lz4_decode(&[0x30, b'a', b'b'], 3).is_err());
+        assert!(lz4_decode(&[0x30, b'a', b'b', b'c'], 4).is_err());
+    }
+
+    #[test]
+    fn compiler_table_file_round_trips_and_checks_integrity() {
+        let compiler = test_compiler_tables();
+        let bytes = compiler.encode().unwrap();
+        assert_eq!(&bytes[..8], &MOE_COMPILER_TABLE_MAGIC[..]);
+        let decoded = MoeCompilerTables::decode(&bytes).unwrap();
+        assert_eq!(decoded.hash_table, compiler.hash_table);
+        assert_eq!(decoded.stub_constants, compiler.stub_constants);
+        assert_eq!(
+            MoeCompilerTables::decode(b"short").unwrap_err(),
+            MoeError::Table("truncated compiler table header")
+        );
+        let mut bad = bytes.clone();
+        bad[MOE_COMPILER_TABLE_HEADER_LEN] ^= 1;
+        assert_eq!(
+            MoeCompilerTables::decode(&bad).unwrap_err(),
+            MoeError::Table("compiler table checksum mismatch")
+        );
+        let short = MoeCompilerTables {
+            hash_table: vec![0; 16],
+            stub_constants: compiler.stub_constants.clone(),
+        };
+        assert!(short.validate().is_err());
+    }
+
+    #[test]
+    fn key_stubs_generate_and_run() {
+        let compiler = test_compiler_tables();
+        let stubs = generate_key_stubs(&compiler).unwrap();
+        assert_eq!(stubs.len(), 512);
+        assert!(stubs.iter().all(|stub| (35..=128).contains(&stub.len())));
+        // mov edi, ecx; mov eax, edi; ret
+        assert_eq!(
+            run_key_stub(&[0x8B, 0xF9, 0x8B, 0xC7, 0xC3], 0x1234_5678, &compiler.stub_constants)
+                .unwrap(),
+            0x1234_5678
+        );
+        // mov eax, 5; add eax, 3; ret
+        let add = [0xB8, 5, 0, 0, 0, 0x05, 3, 0, 0, 0, 0xC3];
+        assert_eq!(run_key_stub(&add, 0, &compiler.stub_constants).unwrap(), 8);
+        let crypto = MoeTextCrypto::new(&compiler).unwrap();
+        let (k1, k2) = crypto.key_pair(0xDEAD_BEEF).unwrap();
+        assert_ne!(k1 & 0xFF, 0);
+        let (k1_again, k2_again) = crypto.key_pair(0xDEAD_BEEF).unwrap();
+        assert_eq!((k1, k2), (k1_again, k2_again));
+    }
+
+    #[test]
+    fn text_keystream_matches_captured_vectors() {
+        let compiler = test_compiler_tables();
+        let crypto = MoeTextCrypto::new(&compiler).unwrap();
+        let hex = |bytes: [u8; 64]| {
+            bytes
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        };
+        assert_eq!(
+            hex(crypto.keystream(0x8E82_A0CE, 389)),
+            "6cef1376f3b0b95a3640f5da73223dba8cabc8d4f33faead511a94ddcd04bb24a69689f8c2e431e60b4e1359f9e953f06367054f03d48f70e997663a201768d9"
+        );
+        assert_eq!(
+            hex(crypto.keystream(0xC042_E807, 390)),
+            "9e5cfa46797d48b3922dbaa92b55d215f1b4e6436577c63f5273e80c7a61e16e44161498fa50ebfb869c67353b96081777c05ec33c7852787a2d13d55f769441"
+        );
+    }
+
+    /// Builds a synthetic expanded `Sena.bin` input with two records.
+    fn synthetic_sena_plain(compiler: &MoeCompilerTables) -> (Vec<u8>, Vec<(u32, String)>) {
+        let crypto = MoeTextCrypto::new(compiler).unwrap();
+        let texts = [(6u32, "快进"), (7u32, "自动")];
+        let mut plain = Vec::new();
+        plain.extend_from_slice(&0x54C1_0208u32.to_le_bytes());
+        let mut expected = Vec::new();
+        for (i, (key, text)) in texts.iter().enumerate() {
+            let b = 0x1000_0000u32 + (i as u32) * 0x12345;
+            let mut payload = Nls::Gbk.encode(text).unwrap();
+            crypto.decrypt_payload(&mut payload, b, *key).unwrap();
+            let a = crypto.hash_word(b) ^ payload.len() as u32;
+            let c = *key ^ crypto.hash_word(!b);
+            plain.extend_from_slice(&a.to_le_bytes());
+            plain.extend_from_slice(&b.to_le_bytes());
+            plain.extend_from_slice(&c.to_le_bytes());
+            plain.extend_from_slice(&payload);
+            expected.push((*key, (*text).to_owned()));
+        }
+        (plain, expected)
+    }
+
+    #[test]
+    fn sena_table_parses_records_with_synthetic_constants() {
+        let compiler = test_compiler_tables();
+        let (plain, expected) = synthetic_sena_plain(&compiler);
+        let table = MoeSenaTable::parse(&plain, &compiler).unwrap();
+        assert_eq!(table.len(), expected.len());
+        for (key, text) in &expected {
+            assert_eq!(table.lookup(*key), Some(text.as_str()));
+        }
+        assert_eq!(table.lookup(999), None);
+    }
+
+    #[test]
+    fn sena_table_opens_from_a_synthetic_container() {
+        let tables = test_tables();
+        let compiler = test_compiler_tables();
+        let (plain, expected) = synthetic_sena_plain(&compiler);
+        let seed = 0x1234_5678u32;
+        let mut body = literal_lz4(&plain);
+        let packed_size = body.len() as u32;
+        encrypt_resource_body(&mut body, packed_size, seed);
+
+        let name = b"Sena.bin";
+        let mut expanded = Vec::new();
+        expanded.extend_from_slice(&(plain.len() as u32).to_le_bytes());
+        expanded.extend_from_slice(&packed_size.to_le_bytes());
+        expanded.extend_from_slice(&1u32.to_le_bytes());
+        expanded.extend_from_slice(&(MOE_HEADER_SIZE as u32).to_le_bytes());
+        expanded.extend_from_slice(&seed.to_le_bytes());
+        expanded.extend_from_slice(&(name.len() as u32).to_le_bytes());
+        expanded.extend_from_slice(name);
+        expanded.push(0);
+
+        let mut encrypted_index = literal_lz(&expanded);
+        let cipher = XmoeCipher::new(&tables);
+        cipher.decrypt_in_place(&mut encrypted_index, 0).unwrap();
+
+        let mut head = [0u8; MOE_HEADER_SIZE];
+        head[..4].copy_from_slice(&MOE_MAGIC);
+        head[4..8].copy_from_slice(&1u32.to_le_bytes());
+        head[8..12].copy_from_slice(&((MOE_HEADER_SIZE as u32) + packed_size).to_le_bytes());
+        head[12..16].copy_from_slice(&(expanded.len() as u32).to_le_bytes());
+        head[16..20].copy_from_slice(&(encrypted_index.len() as u32).to_le_bytes());
+        let mut raw: Vec<u8> = head
+            .iter()
+            .enumerate()
+            .map(|(i, byte)| *byte ^ tables.sbox[i])
+            .collect();
+        raw.extend_from_slice(&body);
+        raw.extend_from_slice(&encrypted_index);
+
+        let table = MoeSenaTable::open(&raw, &tables, &compiler).unwrap();
+        assert_eq!(table.len(), expected.len());
+        for (key, text) in &expected {
+            assert_eq!(table.lookup(*key), Some(text.as_str()));
         }
     }
 }

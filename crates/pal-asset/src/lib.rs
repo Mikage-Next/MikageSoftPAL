@@ -22,11 +22,13 @@ pub use decrypt::{decrypt_dollar_payload, decrypt_pal_dollar_file};
 pub use error::{AssetError, Result};
 pub use key::{make_pac_key, normalize_pal_name_bytes, PacKey};
 pub use moe::{
-    decrypt_index, decrypt_resource_body, lz_decode, name_hash, parse_index_records, probe,
-    read_entry, MoeArchive,
-    MoeCipher, MoeEntry, MoeError, MoeHeader, MoeIndex, MoeLayout, MoeProbe, MoeRecord,
-    MoeResource, MoeSchema, MoeTables, MoeTextTable, XmoeCipher, MOE_BLOCK_SIZE,
-    MOE_HEADER_SIZE, MOE_MAGIC, MOE_TABLE_MAGIC, MOE_TABLE_VERSION, MOE_TEXT_CODEPAGE,
+    decrypt_index, decrypt_resource_body, generate_key_stubs, lz4_decode, lz_decode, name_hash,
+    parse_index_records, probe, read_entry, run_key_stub, MoeArchive, MoeCipher, MoeCompilerTables,
+    MoeEntry, MoeError, MoeHeader, MoeIndex, MoeLayout, MoeProbe, MoeRecord, MoeResource,
+    MoeSchema, MoeSenaTable, MoeTables, MoeTextCrypto, MoeTextTable, XmoeCipher,
+    MOE_BLOCK_SIZE, MOE_COMPILER_HASH_LEN, MOE_COMPILER_STUB_CONSTANTS,
+    MOE_COMPILER_TABLE_MAGIC, MOE_COMPILER_TABLE_VERSION, MOE_HEADER_SIZE, MOE_MAGIC,
+    MOE_TABLE_MAGIC, MOE_TABLE_VERSION, MOE_TEXT_CODEPAGE,
 };
 pub use nls::Nls;
 pub use pac::{PacArchive, PacBucket, PacEntry};

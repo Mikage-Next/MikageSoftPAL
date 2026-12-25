@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use pal_asset::{GamePatch, MoeTables, Nls};
+use pal_asset::{GamePatch, MoeCompilerTables, MoeTables, Nls};
 
 use crate::log;
 
@@ -20,6 +20,10 @@ pub struct Found {
     /// when the file is missing or fails validation; the runtime never ships
     /// these bytes itself.
     pub moe_tables: Option<MoeTables>,
+    /// Compiler constants exported by the user into `moe-compiler.bin` (the
+    /// record hash table and key-stub constants for `Sena.bin`). Absent when
+    /// the file is missing or fails validation.
+    pub moe_compiler_tables: Option<MoeCompilerTables>,
 }
 
 /// Reads the translation patch in the game folder, if there is one the
@@ -64,13 +68,26 @@ fn detect_xmoe(root: &Path) -> Found {
             }
         }
     });
+    let moe_compiler_tables = find_file(root, "moe-compiler.bin").and_then(|path| {
+        match MoeCompilerTables::read(&path) {
+            Ok(tables) => Some(tables),
+            Err(err) => {
+                log::emit(
+                    log::WARN,
+                    &format!("moe compiler tables at {} are unusable: {err:?}", path.display()),
+                );
+                None
+            }
+        }
+    });
     log::emit(
         log::INFO,
         &format!(
-            "moe patch: container {}, overlays {:?}, host tables {}",
+            "moe patch: container {}, overlays {:?}, host tables {}, compiler tables {}",
             container.display(),
             overlay_dirs,
-            if moe_tables.is_some() { "loaded" } else { "absent" }
+            if moe_tables.is_some() { "loaded" } else { "absent" },
+            if moe_compiler_tables.is_some() { "loaded" } else { "absent" }
         ),
     );
     Found {
@@ -81,6 +98,7 @@ fn detect_xmoe(root: &Path) -> Found {
         }),
         moe_container: Some(container),
         moe_tables,
+        moe_compiler_tables,
     }
 }
 
@@ -166,6 +184,7 @@ fn read_longinus(root: &Path, ini: &Path) -> Option<Found> {
         }),
         moe_container: None,
         moe_tables: None,
+        moe_compiler_tables: None,
     })
 }
 
@@ -229,6 +248,7 @@ pub fn has_chinese_archives(root: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pal_asset::{MOE_COMPILER_HASH_LEN, MOE_COMPILER_STUB_CONSTANTS};
 
     #[test]
     fn reads_a_longinus_redirect_and_code_map() {
@@ -306,6 +326,41 @@ mod tests {
         std::fs::write(root.join("moe-tables.bin"), b"not a table").unwrap();
         let found = detect(&root);
         assert!(found.moe_tables.is_none());
+        assert!(found.moe_container.is_some());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn loads_host_supplied_moe_compiler_tables() {
+        let root = std::env::temp_dir()
+            .join(format!("sena-mobile-moe-compiler-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("Sena.moe"), [0u8; 32]).unwrap();
+        std::fs::write(root.join("XmoeCompiler.dll"), b"").unwrap();
+        let compiler = MoeCompilerTables {
+            hash_table: vec![0; MOE_COMPILER_HASH_LEN],
+            stub_constants: vec![1; MOE_COMPILER_STUB_CONSTANTS],
+        };
+        std::fs::write(root.join("moe-compiler.bin"), compiler.encode().unwrap()).unwrap();
+        let found = detect(&root);
+        let loaded = found.moe_compiler_tables.expect("compiler table file should load");
+        assert_eq!(loaded.hash_table.len(), MOE_COMPILER_HASH_LEN);
+        assert_eq!(loaded.stub_constants.len(), MOE_COMPILER_STUB_CONSTANTS);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ignores_a_corrupt_moe_compiler_tables_file() {
+        let root = std::env::temp_dir()
+            .join(format!("sena-mobile-moe-badcompiler-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("Sena.moe"), [0u8; 32]).unwrap();
+        std::fs::write(root.join("XmoeCompiler.dll"), b"").unwrap();
+        std::fs::write(root.join("moe-compiler.bin"), b"not a table").unwrap();
+        let found = detect(&root);
+        assert!(found.moe_compiler_tables.is_none());
         assert!(found.moe_container.is_some());
         let _ = std::fs::remove_dir_all(&root);
     }
